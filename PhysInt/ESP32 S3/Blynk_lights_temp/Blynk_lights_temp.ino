@@ -1,139 +1,249 @@
-/*
-  Blynk button runs a three-LED sequence, plus DHT11 temperature and humidity
-  Board: Seeed Studio XIAO ESP32S3 (Sense)
+/* 
+  This sketch uses non-blocking Wi-Fi reconnection and periodically attempts 
+  to reconnect to Blynk, so local functions remain available offline. 
+*/ 
 
-  Based on the Blynk quickstart template.
-    V0 : switch/button widget. Turning it on starts the LED sequence.
-    V1 : LED widget. Shows 1 while the sequence is running.
-    V4 : temperature from the DHT11 (Double, degrees C)
-    V5 : humidity from the DHT11 (Double, percent)
+#define BLYNK_TEMPLATE_ID   "TMPL4lduL5sgx" 
+#define BLYNK_TEMPLATE_NAME "CA2" 
+#define BLYNK_AUTH_TOKEN    "0dhVHddffGzVdzTousJOzgya0Yh6wc0R" 
+#define BLYNK_PRINT Serial 
 
-  LEDs (each anode through 220 ohm, cathodes to GND):
-    LED 1: D1,  LED 2: D4,  LED 3: D5
+#include <Arduino.h> 
+#include <Wire.h> 
+#include <U8x8lib.h> 
 
-  DHT11 (3-pin module):
-    VCC  -> 3V3
-    GND  -> GND
-    DATA -> D2
+#include <WiFi.h> 
+#include <WiFiClient.h> 
+#include <BlynkSimpleEsp32_SSL.h> 
 
-  Libraries: Blynk, DHT sensor library (Adafruit), Adafruit Unified Sensor
-*/
-/* Fill-in information from Blynk Device Info here */
-#define BLYNK_TEMPLATE_ID      "" //Blynk Template ID
-#define BLYNK_TEMPLATE_NAME         ""     //Blynk Template Name
-#define BLYNK_AUTH_TOKEN            "" //Auth Toked
+char ssid[] = "M wifi"; 
+char pass[] = "doggo344"; 
+const int BUZZER_PIN = A3; 
 
-/* Comment this out to disable prints and save space */
-#define BLYNK_PRINT Serial
+// The XIAO ESP32S3 uses D4 as SDA and D5 as SCL. 
+U8X8_SSD1306_128X64_NONAME_HW_I2C oled( 
+  /* reset=*/ U8X8_PIN_NONE, 
+  /* clock=*/ SCL, 
+  /* data=*/ SDA 
+); 
 
-#include <WiFi.h>
-#include <WiFiClient.h>
-#include <BlynkSimpleEsp32_SSL.h>   // SSL version: blynk.cloud on port 443
-#include <DHT.h>
+// connection / buzzer state  
+bool wifiConnected = false; 
+bool blynkConnected = false; 
 
-// Your WiFi credentials.
-char ssid[] = "";
-char pass[] = "";
+bool connectionBeepRequested = false; 
+bool buzzerIsPlaying = false; 
 
-const int LED_PINS[3] = {D1, D4, D5};
+unsigned long buzzerStartedAt = 0; 
+const unsigned long BUZZER_DURATION_MS = 1000; 
+const unsigned int BUZZER_FREQUENCY = 2000; 
 
-// ---- DHT11 settings ----
-#define DHT_PIN  D2
-#define DHT_TYPE DHT11
-const unsigned long SENSOR_INTERVAL_MS = 5000;   // DHT11 cannot be read faster than about 1 Hz
+unsigned long lastDisplayUpdate = 0; 
+const unsigned long DISPLAY_INTERVAL_MS = 500; 
 
-DHT dht(DHT_PIN, DHT_TYPE);
-BlynkTimer timer;
+unsigned long lastWifiAttempt = 0; 
+const unsigned long WIFI_RETRY_INTERVAL_MS = 10000; 
 
-// ---- Sequence state (non-blocking, so Blynk keeps running) ----
-bool running = false;
-int step = 0;
-unsigned long lastStep = 0;
-const unsigned long STEP_MS = 150;
-// Chase 1,2,3,2,1 (5 steps), then three flashes (6 steps: on, off, on, off, on, off)
-const int CHASE_PATTERN[5] = {0, 1, 2, 1, 0};
-const int CHASE_STEPS = 5;
-const int FLASH_STEPS = 6;
-const int TOTAL_STEPS = CHASE_STEPS + FLASH_STEPS;
+unsigned long lastBlynkAttempt = 0; 
+const unsigned long BLYNK_RETRY_INTERVAL_MS = 5000; 
 
-void setAll(bool on) {
-  for (int i = 0; i < 3; i++) digitalWrite(LED_PINS[i], on ? HIGH : LOW);
-}
+// oled display  
+void updateDisplay() { 
+  oled.clear(); 
+  oled.setFont(u8x8_font_chroma48medium8_r); 
+  oled.setCursor(0, 0); 
+  oled.print("STATUS DEVICE"); 
+  oled.setCursor(0, 2); 
 
-void startSequence() {
-  if (running) return;
-  running = true;
-  step = 0;
-  lastStep = 0;
-  Blynk.virtualWrite(V1, 1);          // LED widget on while running
-}
+  if (WiFi.status() == WL_CONNECTED) { 
+    oled.print("WiFi: Connected"); 
+  } else { 
+    oled.print("WiFi: Connecting"); 
+  } 
 
-void updateSequence() {
-  if (!running) return;
-  if (millis() - lastStep < STEP_MS) return;
-  lastStep = millis();
+  oled.setCursor(0, 4); 
+  if (Blynk.connected()) { 
+    oled.print("Blynk: Connected"); 
+  } else { 
+    oled.print("Blynk: Waiting"); 
+  } 
 
-  if (step < CHASE_STEPS) {
-    setAll(false);
-    digitalWrite(LED_PINS[CHASE_PATTERN[step]], HIGH);
-  } else if (step < TOTAL_STEPS) {
-    setAll((step - CHASE_STEPS) % 2 == 0);
-  } else {
-    // Finished: LEDs off, reset the switch and the LED widget on the dashboard
-    setAll(false);
-    running = false;
-    Blynk.virtualWrite(V0, 0);
-    Blynk.virtualWrite(V1, 0);
-    return;
-  }
-  step++;
-}
+  oled.setCursor(0, 6); 
 
-// Read the DHT11 and send the values to Blynk
-void sendSensorData() {
-  float humidity    = dht.readHumidity();
-  float temperature = dht.readTemperature();   // degrees Celsius
+  if (WiFi.status() != WL_CONNECTED) { 
+    oled.print("WiFi unavailable"); 
+  } else if (!Blynk.connected()) { 
+    oled.print("Cloud unavailable"); 
+  } else { 
+    oled.print("System online"); 
+  } 
+} 
 
-  // A failed read returns NaN, so skip the update rather than send rubbish
-  if (isnan(humidity) || isnan(temperature)) {
-    Serial.println("DHT11 read failed. Check wiring and pin.");
-    return;
-  }
+// buzzer 
+void startConnectionBeep() { 
+  tone(BUZZER_PIN, BUZZER_FREQUENCY); 
+  buzzerStartedAt = millis(); 
+  buzzerIsPlaying = true; 
+} 
 
-  Serial.printf("Temperature: %.1f C, Humidity: %.0f %%\n", temperature, humidity);
-  Blynk.virtualWrite(V4, temperature);
-  Blynk.virtualWrite(V5, humidity);
-}
+void updateBuzzer() { 
 
-// Called every time the V0 widget changes
-BLYNK_WRITE(V0) {
-  if (param.asInt() == 1) startSequence();
-}
+  // Start the confirmation sound after the Blynk connection callback. 
 
-// Called when the device connects to Blynk Cloud
-BLYNK_CONNECTED() {
-  Blynk.virtualWrite(V0, 0);
-  Blynk.virtualWrite(V1, 0);
-}
+  if (connectionBeepRequested && !buzzerIsPlaying) { 
+    connectionBeepRequested = false; 
+    startConnectionBeep(); 
+  } 
 
-void setup() {
-  Serial.begin(115200);
-  Serial.println("hello Blynk");
+  // Stop the sound after exactly 1 seconds (without blocking the loop). 
+  if (buzzerIsPlaying && 
+      millis() - buzzerStartedAt >= BUZZER_DURATION_MS) { 
+    noTone(BUZZER_PIN); 
+    buzzerIsPlaying = false; 
 
-  for (int i = 0; i < 3; i++) pinMode(LED_PINS[i], OUTPUT);
-  setAll(false);
+  } 
 
-  dht.begin();
+} 
+// blynk call back 
+// runs whenever the device successfully connects to Blynk Cloud. 
+BLYNK_CONNECTED() { 
+  Serial.println("Connected to Blynk Cloud!"); 
+  connectionBeepRequested = true; 
+} 
 
-  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+void setup() { 
+  Serial.begin(115200); 
+  delay(100); 
+  pinMode(BUZZER_PIN, OUTPUT); 
+  noTone(BUZZER_PIN); 
 
-  // Read the sensor on a timer so it never blocks the LED sequence
-  timer.setInterval(SENSOR_INTERVAL_MS, sendSensorData);
-}
+  // Start OLED using default I2C pins. 
+  Wire.begin(SDA, SCL); 
+  oled.begin(); 
+  oled.setFlipMode(1);  
+  oled.clear(); 
+  oled.setFont(u8x8_font_chroma48medium8_r); 
+  oled.setCursor(0, 0); 
+  oled.print("Starting..."); 
+  oled.setCursor(0, 2); 
+  oled.print("WiFi: Connecting"); 
+  oled.setCursor(0, 4); 
+  oled.print("Blynk: Waiting"); 
 
-void loop() {
-  Blynk.run();
-  timer.run();
-  updateSequence();
-  // Avoid delay() here, so the sequence and Blynk both keep running.
-}
+  // Wi-Fi connection, the loop will monitor and retry it. 
+  WiFi.mode(WIFI_STA); 
+  WiFi.setAutoReconnect(true); 
+  WiFi.begin(ssid, pass); 
+  lastWifiAttempt = millis(); 
+
+  // configuring Blynk without using Blynk.begin(), because it blocks while connecting. 
+  Blynk.config(BLYNK_AUTH_TOKEN); 
+  Serial.println("Device started. Connecting to Wi-Fi and Blynk..."); 
+
+  //ultrasonic sensor 
+  setupUltrasonicSensor(); 
+} 
+
+void loop() { 
+  unsigned long now = millis(); 
+
+  //retry if disconnected. 
+  wifiConnected = (WiFi.status() == WL_CONNECTED); 
+  if (!wifiConnected && 
+      now - lastWifiAttempt >= WIFI_RETRY_INTERVAL_MS) { 
+    Serial.println("Retrying Wi-Fi connection..."); 
+    WiFi.disconnect(); 
+    WiFi.begin(ssid, pass); 
+    lastWifiAttempt = now; 
+  } 
+
+  // Blynk connection only when Wi-Fi is available. 
+  if (wifiConnected) { 
+    if (Blynk.connected()) { 
+      Blynk.run(); 
+    } else if (now - lastBlynkAttempt >= BLYNK_RETRY_INTERVAL_MS) { 
+      Serial.println("Attempting Blynk connection..."); 
+      lastBlynkAttempt = now; 
+      Blynk.connect(1000);  
+    } 
+  } 
+
+  blynkConnected = Blynk.connected(); 
+
+  // update OLED periodically rather than clearing it on every loop. 
+  if (now - lastDisplayUpdate >= DISPLAY_INTERVAL_MS) { 
+    updateDisplay(); 
+    lastDisplayUpdate = now; 
+  } 
+
+  // 1sec confirmation beep. 
+  updateBuzzer(); 
+
+  //ultrasonic sensor 
+  updateUltrasonicSensor(); 
+} 
+
+//ultrasonic distance senor test 
+
+//wiring: 
+//   HC-SR04 VCC  -> 3V3 
+//   HC-SR04 GND  -> GND 
+//   HC-SR04 TRIG -> XIAO D1 
+//   HC-SR04 ECHO -> XIAO D2  
+
+// This makes one short beep when an object first enters the detection range. 
+// It will not continuously beep while the object remains there. 
+
+ 
+const int TRIG_PIN = D1; 
+const int ECHO_PIN = D2; 
+
+const float DETECTION_DISTANCE_CM = 10.0; 
+bool objectWasInRange = false; 
+
+ 
+
+void setupUltrasonicSensor() { 
+  pinMode(TRIG_PIN, OUTPUT); 
+  pinMode(ECHO_PIN, INPUT); 
+} 
+
+ 
+
+float readDistanceCM() { 
+  digitalWrite(TRIG_PIN, LOW); 
+  delayMicroseconds(2); 
+  digitalWrite(TRIG_PIN, HIGH); 
+  delayMicroseconds(5); 
+  digitalWrite(TRIG_PIN, LOW); 
+
+  // Timeout after 25ms to avoid waiting indefinitely. 
+  unsigned long duration = pulseIn(ECHO_PIN, HIGH, 25000); 
+
+  if (duration == 0) { 
+    return -1;  // No valid echo received. 
+  } 
+  return (duration * 0.0343) / 2.0; 
+} 
+
+ 
+
+void updateUltrasonicSensor() { 
+  float distance = readDistanceCM(); 
+
+  if (distance > 0 && distance <= DETECTION_DISTANCE_CM) { 
+    if (!objectWasInRange) { 
+      Serial.println("Object detected within range!"); 
+      //confirmation bleep
+      tone(BUZZER_PIN, 1500, 200); 
+      objectWasInRange = true; 
+    } 
+  } else { 
+
+    objectWasInRange = false; 
+
+  } 
+
+} 
+
+ 

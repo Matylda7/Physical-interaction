@@ -3,6 +3,10 @@
 #include <Wire.h>
 
 U8X8_SSD1306_128X64_NONAME_HW_I2C u8x8(/* reset=*/ U8X8_PIN_NONE, /* clock=*/ SCL, /* data=*/ SDA );   // OLEDs without Reset of the Display
+const int BUTTON_PIN = D1;
+bool systemOn = false;
+bool lastButtonState = HIGH;
+unsigned long lastDebounceTime = 0;
 
 bool wasConnectedWifi = false;
 bool isConnectedWifi = false;
@@ -10,7 +14,7 @@ bool isConnectedWifi = false;
 bool wasConnectedBlynk = false;
 bool isConnectedBlynk = false;
 
-
+unsigned long systemStartTime = 0; // when button was turned on
 unsigned long bothConnectedTime = 0;
 bool screenCleared = false;
 
