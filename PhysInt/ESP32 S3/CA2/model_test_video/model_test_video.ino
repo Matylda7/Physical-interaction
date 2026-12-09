@@ -1,22 +1,18 @@
 /*
- * Rock Paper Scissors - Object Detection Debugger (with RGB/BGR Toggle)
+ * Rock Paper Scissors - Object Detection (Production / Physical Interaction Ready)
  * Hardware: Seeed Studio XIAO ESP32S3 Sense
- * 
- * Connect to Wi-Fi: "XIAO-RPS-CAM" (password: 12345678)
- * Open browser to: http://192.168.4.1
+ * Library: gesture_recognition_inferencing (Object Detection)
+ *
+ * Key settings:
+ * - Direct RGB byte order (ESP32 Arduino Core 3.x)
+ * - In-place center-crop & resize matching Edge Impulse Studio
+ * - Consecutive-frame debouncing for reliable physical triggers
  */
 
-#include <WiFi.h>
-#include <WebServer.h>
 #include <gesture_recognition_inferencing.h>
 #include "edge-impulse-sdk/dsp/image/image.hpp"
 #include "esp_camera.h"
 #include "img_converters.h"
-
-const char* AP_SSID = "XIAO-RPS-CAM";
-const char* AP_PASS = "12345678";
-
-WebServer server(80);
 
 // XIAO ESP32S3 Sense Camera Pins
 #define PWDN_GPIO_NUM     -1
@@ -38,104 +34,22 @@ WebServer server(80);
 #define HREF_GPIO_NUM     47
 #define PCLK_GPIO_NUM     13
 
+// Camera capture resolution
 #define CAMERA_WIDTH      320
 #define CAMERA_HEIGHT     240
 #define CAMERA_FRAME_SIZE FRAMESIZE_QVGA
 #define JPEG_QUALITY      12
 
+// Adjust these two values to tune responsiveness vs. false triggers
+#define CONFIDENCE_THRESHOLD 0.60f  // Minimum confidence (0.0 - 1.0)
+const int REQUIRED_PREDICTIONS = 3; // Consecutive matching frames needed
+
+// Full-frame PSRAM buffer
 static uint8_t *snapshot_buf = nullptr;
-static uint8_t *jpeg_out_buf = nullptr;
-static size_t   jpeg_out_len = 0;
 
-// Toggleable color order (true = BGR->RGB for ESP32 core 2.x, false = direct RGB for core 3.x)
-bool swapRedBlue = true;
-
-String latestResultText = "Waiting for frame...";
-String latestBoxesJSON  = "[]";
-
-const char INDEX_HTML[] PROGMEM = R"rawliteral(
-<!DOCTYPE html>
-<html>
-<head>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>XIAO ESP32S3 Edge Impulse Debugger</title>
-  <style>
-    body { font-family: system-ui, sans-serif; background: #111; color: #eee; text-align: center; margin: 0; padding: 16px; }
-    .container { display: flex; flex-wrap: wrap; justify-content: center; gap: 20px; margin-top: 16px; }
-    .card { background: #1e1e1e; padding: 12px; border-radius: 10px; }
-    canvas { border: 2px solid #444; border-radius: 6px; background: #000; max-width: 100%; }
-    #status { font-size: 1.2rem; font-weight: bold; color: #4ade80; margin: 12px 0; }
-    button { background: #2563eb; color: white; border: none; padding: 10px 18px; font-size: 1rem; border-radius: 8px; cursor: pointer; margin: 8px; }
-    button:active { background: #1d4ed8; }
-  </style>
-</head>
-<body>
-  <h2>XIAO ESP32S3 Vision Debugger</h2>
-  <button onclick="toggleColor()">Swap RGB / BGR Order</button>
-  <div id="modeLabel">Color Mode: BGR -> RGB (Core 2.x)</div>
-  <div id="status">Loading...</div>
-  <div class="container">
-    <div class="card">
-      <div><strong>1. Raw Camera Frame (320x240)</strong></div><br>
-      <canvas id="rawCanvas" width="320" height="240"></canvas>
-    </div>
-    <div class="card">
-      <div><strong>2. Model Crop & Detections</strong></div><br>
-      <canvas id="modelCanvas" width="240" height="240"></canvas>
-    </div>
-  </div>
-
-  <script>
-    const rawCtx = document.getElementById('rawCanvas').getContext('2d');
-    const modelCtx = document.getElementById('modelCanvas').getContext('2d');
-    const statusDiv = document.getElementById('status');
-    const modeLabel = document.getElementById('modeLabel');
-
-    async function toggleColor() {
-      const res = await fetch('/toggle');
-      const data = await res.json();
-      modeLabel.innerText = data.swap ? "Color Mode: BGR -> RGB (Core 2.x)" : "Color Mode: Direct RGB (Core 3.x)";
-    }
-
-    async function updateFrame() {
-      try {
-        const metaRes = await fetch('/status');
-        const meta = await metaRes.json();
-        statusDiv.innerText = meta.text;
-        modeLabel.innerText = meta.swap ? "Color Mode: BGR -> RGB (Core 2.x)" : "Color Mode: Direct RGB (Core 3.x)";
-
-        const img = new Image();
-        img.onload = () => {
-          rawCtx.drawImage(img, 0, 0, 320, 240);
-          rawCtx.strokeStyle = '#22c55e';
-          rawCtx.lineWidth = 2;
-          rawCtx.strokeRect(40, 0, 240, 240);
-
-          modelCtx.drawImage(img, 40, 0, 240, 240, 0, 0, 240, 240);
-
-          const scale = 240 / meta.input_w;
-          meta.boxes.forEach(b => {
-            modelCtx.strokeStyle = '#ef4444';
-            modelCtx.lineWidth = 3;
-            modelCtx.strokeRect(b.x * scale, b.y * scale, b.w * scale, b.h * scale);
-            modelCtx.fillStyle = '#ef4444';
-            modelCtx.font = 'bold 14px sans-serif';
-            modelCtx.fillText(`${b.label} (${Math.round(b.val*100)}%)`, b.x * scale, Math.max(16, b.y * scale - 4));
-          });
-
-          setTimeout(updateFrame, 150);
-        };
-        img.onerror = () => setTimeout(updateFrame, 500);
-        img.src = '/capture?t=' + Date.now();
-      } catch (e) {
-        setTimeout(updateFrame, 500);
-      }
-    }
-    updateFrame();
-  </script>
-</body>
-</html>
-)rawliteral";
+// Stability tracking state
+String previousGesture = "";
+int consecutivePredictions = 0;
 
 bool ei_camera_init() {
   camera_config_t config = {};
@@ -165,86 +79,153 @@ bool ei_camera_init() {
   config.fb_location  = CAMERA_FB_IN_PSRAM;
   config.grab_mode    = CAMERA_GRAB_WHEN_EMPTY;
 
-  return (esp_camera_init(&config) == ESP_OK);
-}
-
-static int ei_camera_get_data(size_t offset, size_t length, float *out_ptr) {
-  size_t pixel_ix = offset * 3;
-  for (size_t i = 0; i < length; i++) {
-    uint8_t c0 = snapshot_buf[pixel_ix];
-    uint8_t c1 = snapshot_buf[pixel_ix + 1];
-    uint8_t c2 = snapshot_buf[pixel_ix + 2];
-
-    if (swapRedBlue) {
-      out_ptr[i] = (float)((c2 << 16) | (c1 << 8) | c0); // BGR -> RGB
-    } else {
-      out_ptr[i] = (float)((c0 << 16) | (c1 << 8) | c2); // Direct RGB
-    }
-    pixel_ix += 3;
+  esp_err_t err = esp_camera_init(&config);
+  if (err != ESP_OK) {
+    Serial.printf("Camera init failed: 0x%x\n", err);
+    return false;
   }
-  return 0;
+
+  return true;
 }
 
-void runInferenceAndSaveFrame() {
+bool ei_camera_capture() {
   camera_fb_t *fb = esp_camera_fb_get();
-  if (!fb) return;
-
-  if (fb->len <= CAMERA_WIDTH * CAMERA_HEIGHT) {
-    memcpy(jpeg_out_buf, fb->buf, fb->len);
-    jpeg_out_len = fb->len;
+  if (!fb) {
+    Serial.println("Camera capture failed!");
+    return false;
   }
 
   size_t fb_w = fb->width;
   size_t fb_h = fb->height;
+
+  if (fb_w * fb_h > CAMERA_WIDTH * CAMERA_HEIGHT) {
+    esp_camera_fb_return(fb);
+    return false;
+  }
+
+  // Convert JPEG to RGB888 (outputs direct RGB in ESP32 Core 3.x)
   bool converted = fmt2rgb888(fb->buf, fb->len, PIXFORMAT_JPEG, snapshot_buf);
   esp_camera_fb_return(fb);
-  if (!converted) return;
 
-  ei::image::processing::crop_and_interpolate_rgb888(
-    snapshot_buf, fb_w, fb_h,
-    snapshot_buf, EI_CLASSIFIER_INPUT_WIDTH, EI_CLASSIFIER_INPUT_HEIGHT
+  if (!converted) {
+    Serial.println("JPEG conversion failed!");
+    return false;
+  }
+
+  // Center-crop and resize in-place to match Edge Impulse input dimensions
+  int res = ei::image::processing::crop_and_interpolate_rgb888(
+    snapshot_buf,
+    fb_w,
+    fb_h,
+    snapshot_buf,
+    EI_CLASSIFIER_INPUT_WIDTH,
+    EI_CLASSIFIER_INPUT_HEIGHT
   );
+
+  return (res == 0);
+}
+
+static int ei_camera_get_data(size_t offset, size_t length, float *out_ptr) {
+  size_t pixel_ix = offset * 3;
+
+  for (size_t i = 0; i < length; i++) {
+    // Direct RGB packing (ESP32 Arduino Core 3.x)
+    uint8_t r = snapshot_buf[pixel_ix];
+    uint8_t g = snapshot_buf[pixel_ix + 1];
+    uint8_t b = snapshot_buf[pixel_ix + 2];
+
+    out_ptr[i] = (float)((r << 16) | (g << 8) | b);
+    pixel_ix += 3;
+  }
+
+  return 0;
+}
+
+/**
+ * Trigger your physical interaction (servos, LEDs, motors, serial commands, etc.)
+ * whenever a gesture is confirmed across REQUIRED_PREDICTIONS frames.
+ */
+void onGestureConfirmed(String gesture, uint32_t centerX, uint32_t centerY) {
+  Serial.printf(">>> CONFIRMED: %s at (%u, %u)\n", gesture.c_str(), centerX, centerY);
+
+  if (gesture == "rock") {
+    // Add physical action for Rock here
+  } else if (gesture == "paper") {
+    // Add physical action for Paper here
+  } else if (gesture == "scissors") {
+    // Add physical action for Scissors here
+  }
+}
+
+void detectGesture() {
+  if (!ei_camera_capture()) {
+    return;
+  }
 
   ei::signal_t signal;
   signal.total_length = EI_CLASSIFIER_INPUT_WIDTH * EI_CLASSIFIER_INPUT_HEIGHT;
   signal.get_data = &ei_camera_get_data;
 
   ei_impulse_result_t result = { 0 };
-  if (run_classifier(&signal, &result, false) != EI_IMPULSE_OK) return;
+  EI_IMPULSE_ERROR err = run_classifier(&signal, &result, false);
 
-  String json = "[";
-  String summary = "No objects detected";
-  float bestVal = 0.0f;
-  bool first = true;
+  if (err != EI_IMPULSE_OK) {
+    Serial.printf("Classifier error: %d\n", err);
+    return;
+  }
+
+  float highestConfidence = 0.0f;
+  String bestLabel = "";
+  uint32_t bestX = 0, bestY = 0, bestW = 0, bestH = 0;
+  bool objectFound = false;
 
   for (uint32_t i = 0; i < result.bounding_boxes_count; i++) {
-    auto bb = result.bounding_boxes[i];
+    ei_impulse_result_bounding_box_t bb = result.bounding_boxes[i];
     if (bb.value == 0) continue;
 
-    if (!first) json += ",";
-    first = false;
-    json += "{\"label\":\"" + String(bb.label) + "\",";
-    json += "\"val\":" + String(bb.value, 3) + ",";
-    json += "\"x\":" + String(bb.x) + ",";
-    json += "\"y\":" + String(bb.y) + ",";
-    json += "\"w\":" + String(bb.width) + ",";
-    json += "\"h\":" + String(bb.height) + "}";
-
-    if (bb.value > bestVal) {
-      bestVal = bb.value;
-      summary = "Detected: " + String(bb.label) + " (" + String(bb.value * 100.0f, 1) + "%)";
+    if (bb.value > highestConfidence) {
+      highestConfidence = bb.value;
+      bestLabel = String(bb.label);
+      bestX = bb.x;
+      bestY = bb.y;
+      bestW = bb.width;
+      bestH = bb.height;
+      objectFound = true;
     }
   }
-  json += "]";
 
-  latestBoxesJSON  = json;
-  latestResultText = summary + " | " + String(result.timing.classification) + " ms";
-  Serial.println(latestResultText);
+  if (objectFound && highestConfidence >= CONFIDENCE_THRESHOLD) {
+    Serial.printf("Detected: %s (%.1f%%) | %d ms\n",
+                  bestLabel.c_str(),
+                  highestConfidence * 100.0f,
+                  result.timing.dsp + result.timing.classification);
+
+    if (bestLabel == previousGesture) {
+      consecutivePredictions++;
+    } else {
+      previousGesture = bestLabel;
+      consecutivePredictions = 1;
+    }
+
+    if (consecutivePredictions == REQUIRED_PREDICTIONS) {
+      uint32_t centerX = bestX + (bestW / 2);
+      uint32_t centerY = bestY + (bestH / 2);
+      onGestureConfirmed(bestLabel, centerX, centerY);
+    }
+  } else {
+    previousGesture = "";
+    consecutivePredictions = 0;
+  }
 }
 
 void setup() {
   Serial.begin(115200);
   delay(1000);
+
+  Serial.println("\n====================================");
+  Serial.println(" RPS OBJECT DETECTION (DIRECT RGB)");
+  Serial.println(" Seeed XIAO ESP32S3 Sense");
+  Serial.println("====================================");
 
   if (!psramFound()) {
     Serial.println("ERROR: Enable OPI PSRAM in Arduino Tools menu!");
@@ -252,40 +233,20 @@ void setup() {
   }
 
   snapshot_buf = (uint8_t *)ps_malloc(CAMERA_WIDTH * CAMERA_HEIGHT * 3);
-  jpeg_out_buf = (uint8_t *)ps_malloc(CAMERA_WIDTH * CAMERA_HEIGHT);
+  if (!snapshot_buf) {
+    Serial.println("ERROR: PSRAM allocation failed!");
+    while (1) delay(1000);
+  }
 
   if (!ei_camera_init()) {
     Serial.println("ERROR: Camera init failed!");
     while (1) delay(1000);
   }
 
-  WiFi.softAP(AP_SSID, AP_PASS);
-  server.on("/", []() { server.send_P(200, "text/html", INDEX_HTML); });
-  server.on("/toggle", []() {
-    swapRedBlue = !swapRedBlue;
-    server.send(200, "application/json", String("{\"swap\":") + (swapRedBlue ? "true" : "false") + "}");
-  });
-  server.on("/capture", []() {
-    if (jpeg_out_len > 0) {
-      server.sendHeader("Cache-Control", "no-cache");
-      server.send_P(200, "image/jpeg", (const char*)jpeg_out_buf, jpeg_out_len);
-    } else {
-      server.send(503, "text/plain", "No frame yet");
-    }
-  });
-  server.on("/status", []() {
-    String payload = "{\"text\":\"" + latestResultText + "\",";
-    payload += "\"swap\":" + String(swapRedBlue ? "true" : "false") + ",";
-    payload += "\"input_w\":" + String(EI_CLASSIFIER_INPUT_WIDTH) + ",";
-    payload += "\"boxes\":" + latestBoxesJSON + "}";
-    server.send(200, "application/json", payload);
-  });
-
-  server.begin();
+  Serial.println("Ready!");
 }
 
 void loop() {
-  server.handleClient();
-  runInferenceAndSaveFrame();
-  delay(50);
+  detectGesture();
+  delay(100); // ~7-8 FPS including inference time
 }
