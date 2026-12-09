@@ -65,8 +65,8 @@ Adafruit_NeoPixel strip(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
 #define ECHO_PIN D2
 const unsigned long SENSOR_CHECK_MS = 300;
 const unsigned long ECHO_TIMEOUT_US = 20000;
-const float GATE_MIN_CM = 10.0f;
-const float GATE_MAX_CM = 25.0f;
+const float GATE_MIN_CM = 30.0f;
+const float GATE_MAX_CM = 55.0f;
 
 // ---- Buzzer settings (A3) ----
 const int BUZZER_PIN = A3;
