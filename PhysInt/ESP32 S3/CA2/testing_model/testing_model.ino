@@ -276,6 +276,46 @@ void classifyGesture() {
 
   // Display individual prediction probabilities
 
+  // Display individual prediction probabilities
+
+Serial.println();
+Serial.println("===== GESTURE PREDICTIONS =====");
+
+Serial.printf("Number of labels: %d\n",
+              EI_CLASSIFIER_LABEL_COUNT);
+
+float highestConfidence = 0;
+int bestClass = -1;
+
+for (uint16_t i = 0;
+     i < EI_CLASSIFIER_LABEL_COUNT;
+     i++) {
+
+    Serial.printf("Processing class %u\n", i);
+
+    const char *label = result.classification[i].label;
+
+    if (label == nullptr) {
+        Serial.println("ERROR: Classification label is NULL!");
+        continue;
+    }
+
+    float confidence = result.classification[i].value;
+
+    Serial.print(label);
+    Serial.print(": ");
+    Serial.print(confidence * 100.0f);
+    Serial.println("%");
+
+    if (confidence > highestConfidence) {
+        highestConfidence = confidence;
+        bestClass = i;
+    }
+}
+
+Serial.println("Prediction loop completed!");
+
+  /*
   Serial.println();
   Serial.println("===== GESTURE PREDICTIONS =====");
 
@@ -339,6 +379,7 @@ void classifyGesture() {
 
   Serial.println("===============================");
 }
+*/
 
 
 void setup() {

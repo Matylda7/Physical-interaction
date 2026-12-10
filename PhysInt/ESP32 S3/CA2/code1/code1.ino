@@ -1,6 +1,6 @@
-#define BLYNK_TEMPLATE_ID   "TMPL4lduL5sgx"
-#define BLYNK_TEMPLATE_NAME "CA2"
-#define BLYNK_AUTH_TOKEN    "0dhVHddffGzVdzTousJOzgya0Yh6wc0R"
+#define BLYNK_TEMPLATE_ID   "TMPgx"
+#define BLYNK_TEMPLATE_NAME "CAls2"
+#define BLYNK_AUTH_TOKEN    "00R"
 
 #define BLYNK_PRINT Serial
 
@@ -19,7 +19,7 @@
 
 // Your WiFi credentials
 char ssid[] = "M wifi";
-char pass[] = "doggo344";
+char pass[] = "d44";
 
 // ---- XIAO ESP32S3 Sense Camera Pins ----
 #define PWDN_GPIO_NUM     -1
@@ -135,9 +135,6 @@ void sendUltrasonicDistance(float distanceCm) {
   snprintf(buf, sizeof(buf), "%.1f cm", distanceCm);
   Serial.print("Ultrasonic: ");
   Serial.println(buf);
-  if (Blynk.connected()) {
-    Blynk.virtualWrite(V3, buf);
-  }
 }
 
 int gestureToColorMode(const String& gesture) {
@@ -147,7 +144,7 @@ int gestureToColorMode(const String& gesture) {
   return 0;
 }
 
-// Reads ultrasonic sensor (10..25 cm). Fail-safe keeps camera active if disconnected.
+// Reads ultrasonic sensor (30...55cm). Fail-safe keeps camera active if disconnected.
 void checkUltrasonicSensor() {
   digitalWrite(TRIG_PIN, LOW);
   delayMicroseconds(2);
@@ -155,16 +152,27 @@ void checkUltrasonicSensor() {
   delayMicroseconds(10);
   digitalWrite(TRIG_PIN, LOW);
 
-  unsigned long duration = pulseIn(ECHO_PIN, HIGH, ECHO_TIMEOUT_US);
-  float distanceCm = (duration * 0.0343f) / 2.0f;
-
-  if (duration == 0 || distanceCm > 350.0f) {
-    if (sensorConnected) {
-      sendErrorMessage("Ultrasonic disconnected/no echo -> Fail-safe ACTIVE");
+  // 1. Wait up to 2ms for ECHO to go HIGH; if it never does, a pin/power line is disconnected
+  unsigned long waitStart = micros();
+  while (digitalRead(ECHO_PIN) == LOW) {
+    if (micros() - waitStart > 2000) {
+      if (sensorConnected) {
+        sendErrorMessage("Ultrasonic disconnected -> Fail-safe ACTIVE");
+      }
+      sensorConnected = false;
+      gestureGateOpen = true;
+      return;
     }
-    sensorConnected = false;
-    gestureGateOpen = true;
-    return;
+  }
+
+  // 2. Measure how long ECHO stays HIGH (caps at ECHO_TIMEOUT_US)
+  unsigned long echoStart = micros();
+  unsigned long duration = 0;
+  while (digitalRead(ECHO_PIN) == HIGH) {
+    duration = micros() - echoStart;
+    if (duration >= ECHO_TIMEOUT_US) {
+      break;
+    }
   }
 
   if (!sensorConnected) {
@@ -172,12 +180,22 @@ void checkUltrasonicSensor() {
   }
   sensorConnected = true;
 
+  // Echo timed out (e.g. facing ceiling): sensor is connected, just out of range
+  if (duration >= ECHO_TIMEOUT_US) {
+    if (gestureGateOpen) {
+      Serial.println("Out of range -> Gesture recognition PAUSED");
+    }
+    gestureGateOpen = false;
+    return;
+  }
+
+  float distanceCm = (duration * 0.0343f) / 2.0f;
   sendUltrasonicDistance(distanceCm);
 
   bool inRange = (distanceCm >= GATE_MIN_CM && distanceCm <= GATE_MAX_CM);
 
   if (inRange && !gestureGateOpen) {
-    Serial.println("In 10-25 cm range -> Gesture recognition ACTIVE");
+    Serial.println("In 30-55 cm range -> Gesture recognition ACTIVE");
   } else if (!inRange && gestureGateOpen) {
     Serial.println("Out of range -> Gesture recognition PAUSED");
   }
